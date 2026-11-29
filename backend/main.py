@@ -48,7 +48,9 @@ from model_arch import build_fusion_model
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MODEL = None
 MODEL_TYPE = None
+MODEL_PATH = None
 MODEL_LOADED = False
+ONNX_IS_V6 = False
 
 SWIN_TRANSFORM = transforms.Compose([
     transforms.Resize((224, 224)),
@@ -69,39 +71,96 @@ DIFF_EPS = 0.01
 MP_FACE = mp.solutions.face_detection
 INFERENCE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
-def get_model():
-    global MODEL, MODEL_TYPE, MODEL_LOADED
-    if MODEL is None:
-        pth_path = "fusion_model_best.pth"
-        onnx_path = "fusion_model_v5_best.onnx"
 
-        if os.path.exists(pth_path):
-            try:
-                model = build_fusion_model()
-                ckpt = torch.load(pth_path, map_location=DEVICE, weights_only=False)
-                st = ckpt.get("model_state", ckpt)
-                model.load_state_dict(st, strict=False)
-                model.to(DEVICE)
-                model.eval()
-                MODEL = model
-                MODEL_TYPE = "pytorch"
-                MODEL_LOADED = True
-                print(f"Loaded PyTorch model from {pth_path} on {DEVICE}.")
-                return MODEL
-            except Exception as e:
-                print(f"Failed to load PyTorch model {pth_path}: {e}")
+def _try_load_pytorch(pth_path: str) -> bool:
+    global MODEL, MODEL_TYPE, MODEL_PATH, MODEL_LOADED, ONNX_IS_V6
+    if not os.path.exists(pth_path):
+        return False
+    try:
+        model = build_fusion_model()
+        ckpt = torch.load(pth_path, map_location=DEVICE, weights_only=False)
+        st = ckpt.get("model_state", ckpt)
+        model.load_state_dict(st, strict=False)
+        model.to(DEVICE)
+        model.eval()
+        MODEL = model
+        MODEL_TYPE = "pytorch"
+        MODEL_PATH = pth_path
+        MODEL_LOADED = True
+        ONNX_IS_V6 = False
+        print(f"Loaded PyTorch model from {pth_path} on {DEVICE}.")
+        return True
+    except Exception as e:
+        print(f"Failed to load PyTorch model {pth_path}: {e}")
+        return False
 
-        if os.path.exists(onnx_path):
-            providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if torch.cuda.is_available() else ['CPUExecutionProvider']
-            MODEL = ort.InferenceSession(onnx_path, providers=providers)
+
+def _try_load_onnx(onnx_candidates: list[str]) -> bool:
+    global MODEL, MODEL_TYPE, MODEL_PATH, MODEL_LOADED, ONNX_IS_V6
+    if ort is None:
+        return False
+    providers = (
+        ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if torch.cuda.is_available()
+        else ["CPUExecutionProvider"]
+    )
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+    for onnx_path in onnx_candidates:
+        if not onnx_path or not os.path.exists(onnx_path):
+            continue
+        try:
+            session = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=providers)
+            MODEL = session
             MODEL_TYPE = "onnx"
+            MODEL_PATH = onnx_path
             MODEL_LOADED = True
-            print(f"Loaded ONNX model from {onnx_path}.")
-            return MODEL
+            ONNX_IS_V6 = len(session.get_inputs()) == 3
+            print(f"Loaded ONNX model ({'v6' if ONNX_IS_V6 else 'v5'}) from {onnx_path}.")
+            return True
+        except Exception as e:
+            print(f"Failed to load ONNX model {onnx_path}: {e}")
+    return False
 
-        MODEL_LOADED = False
-        print(f"Neither {pth_path} nor {onnx_path} found.")
+
+def get_model():
+    global MODEL, MODEL_TYPE, MODEL_PATH, MODEL_LOADED
+    if MODEL is not None:
+        return MODEL
+
+    backend_pref = os.getenv("MODEL_BACKEND", "auto").strip().lower()
+    pth_path = os.getenv("PTH_MODEL_PATH", "fusion_model_best.pth")
+    custom_onnx = os.getenv("ONNX_MODEL_PATH", "").strip()
+    onnx_candidates = [
+        c for c in [
+            custom_onnx,
+            "fusion_model_v6_best_int8.onnx",
+            "fusion_model_v6_best.onnx",
+            "fusion_model_v5_best.onnx",
+        ] if c
+    ]
+
+    if backend_pref == "pytorch":
+        if _try_load_pytorch(pth_path) or _try_load_onnx(onnx_candidates):
+            return MODEL
+    elif backend_pref == "onnx":
+        if _try_load_onnx(onnx_candidates) or _try_load_pytorch(pth_path):
+            return MODEL
+    else:
+        # auto: prefer CUDA PyTorch when GPU is available, otherwise ONNX Runtime on CPU
+        if torch.cuda.is_available():
+            if _try_load_pytorch(pth_path) or _try_load_onnx(onnx_candidates):
+                return MODEL
+        else:
+            if _try_load_onnx(onnx_candidates) or _try_load_pytorch(pth_path):
+                return MODEL
+
+    MODEL_LOADED = False
+    MODEL_PATH = None
+    print(f"Neither {pth_path} nor {onnx_candidates} could be loaded.")
     return MODEL
+
 
 @app.on_event("startup")
 async def startup():
@@ -110,6 +169,7 @@ async def startup():
 # 4. INFERENCE HELPER
 
 CALIBRATED_EER_THRESHOLD = 0.78
+
 
 def calibrate_probability(raw_prob: float, threshold: float = CALIBRATED_EER_THRESHOLD) -> float:
     """
@@ -122,43 +182,89 @@ def calibrate_probability(raw_prob: float, threshold: float = CALIBRATED_EER_THR
     else:
         return float(0.5 + 0.5 * ((raw_prob - threshold) / max(1e-5, (1.0 - threshold))))
 
+
+def _sigmoid_np(logits: np.ndarray) -> np.ndarray:
+    clipped = np.clip(logits, -60.0, 60.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def _prepare_v6_inputs(face_crops: list[np.ndarray], prev_face_rgb: Optional[np.ndarray] = None):
+    """Build batched (B, 1, 3, H, W) PyTorch tensors for sp_frames, app, and mot."""
+    sp_list, app_list, mot_list = [], [], []
+    prev_app_tensor = (
+        RPPG_APP_TRANSFORM(Image.fromarray(prev_face_rgb)).unsqueeze(0).unsqueeze(0)
+        if prev_face_rgb is not None
+        else None
+    )
+
+    for crop in face_crops:
+        pil = Image.fromarray(crop)
+        sp = SWIN_TRANSFORM(pil).unsqueeze(0).unsqueeze(0)        # (1, 1, 3, 224, 224)
+        app = RPPG_APP_TRANSFORM(pil).unsqueeze(0).unsqueeze(0)   # (1, 1, 3, 96, 96)
+        if prev_app_tensor is not None:
+            mot = (app - prev_app_tensor) / (app + prev_app_tensor + DIFF_EPS)
+        else:
+            mot = torch.zeros_like(app)
+
+        sp_list.append(sp)
+        app_list.append(app)
+        mot_list.append(mot)
+        prev_app_tensor = app
+
+    return torch.cat(sp_list, dim=0), torch.cat(app_list, dim=0), torch.cat(mot_list, dim=0)
+
+
+def _run_v6_forward(model, batch_sp: torch.Tensor, batch_app: torch.Tensor, batch_mot: torch.Tensor) -> list[float]:
+    """Run v6 forward pass on PyTorch or ONNX Runtime and return raw sigmoid probabilities."""
+    if MODEL_TYPE == "pytorch":
+        with torch.inference_mode():
+            logits = model(
+                batch_sp.to(DEVICE),
+                batch_app.to(DEVICE),
+                batch_mot.to(DEVICE),
+            )
+            probs = torch.sigmoid(logits).reshape(-1).cpu().tolist()
+            return [float(p) for p in probs]
+
+    # ONNX v6 session: 3 inputs (sp_frames, app, mot) -> logits
+    input_names = [inp.name for inp in model.get_inputs()]
+    ort_inputs = {
+        input_names[0]: batch_sp.numpy().astype(np.float32),
+        input_names[1]: batch_app.numpy().astype(np.float32),
+        input_names[2]: batch_mot.numpy().astype(np.float32),
+    }
+    logits = np.asarray(model.run(None, ort_inputs)[0], dtype=np.float32).reshape(-1)
+    return [float(p) for p in _sigmoid_np(logits)]
+
+
 def infer_face(face_rgb: np.ndarray, prev_face_rgb: Optional[np.ndarray] = None) -> float:
     """Return calibrated probability 0-1 of deepfake (0.5 threshold boundary)."""
     model = get_model()
     if model is None:
         return 0.5  # Fallback if model not loaded
 
-    pil = Image.fromarray(face_rgb)
-
-    if MODEL_TYPE == "pytorch":
-        sp = SWIN_TRANSFORM(pil).unsqueeze(0).unsqueeze(0).to(DEVICE)  # (1, 1, 3, 224, 224)
-        app = RPPG_APP_TRANSFORM(pil).unsqueeze(0).unsqueeze(0).to(DEVICE)  # (1, 1, 3, 96, 96)
-        if prev_face_rgb is not None:
-            prev_pil = Image.fromarray(prev_face_rgb)
-            prev_app = RPPG_APP_TRANSFORM(prev_pil).unsqueeze(0).unsqueeze(0).to(DEVICE)
-            # Normalized difference: (c - p) / (c + p + DIFF_EPS) matching train notebooks
-            mot = (app - prev_app) / (app + prev_app + DIFF_EPS)
-        else:
-            mot = torch.zeros_like(app)  # Fallback for single/first frame
-        with torch.inference_mode():
-            logits = model(sp, app, mot)
-            raw_prob = torch.sigmoid(logits).item()
-            return calibrate_probability(raw_prob)
-    else:
-        vis = SWIN_TRANSFORM(pil).unsqueeze(0).numpy()
-        rppg = RPPG_TRANSFORM(pil).unsqueeze(0).numpy()
-        ort_inputs = {
-            model.get_inputs()[0].name: vis,
-            model.get_inputs()[1].name: rppg
-        }
-        ort_outs = model.run(None, ort_inputs)
-        raw_prob = float(ort_outs[0][0][0])
+    if MODEL_TYPE == "pytorch" or ONNX_IS_V6:
+        batch_sp, batch_app, batch_mot = _prepare_v6_inputs([face_rgb], prev_face_rgb)
+        raw_prob = _run_v6_forward(model, batch_sp, batch_app, batch_mot)[0]
         return calibrate_probability(raw_prob)
+
+    # Legacy 2-input ONNX v5 fallback
+    pil = Image.fromarray(face_rgb)
+    vis = SWIN_TRANSFORM(pil).unsqueeze(0).numpy().astype(np.float32)
+    rppg = RPPG_TRANSFORM(pil).unsqueeze(0).numpy().astype(np.float32)
+    ort_inputs = {
+        model.get_inputs()[0].name: vis,
+        model.get_inputs()[1].name: rppg,
+    }
+    ort_outs = model.run(None, ort_inputs)
+    raw_prob = float(ort_outs[0][0][0])
+    return calibrate_probability(raw_prob)
+
 
 def infer_faces_batch(face_crops: list) -> list:
     """
-    Run batched AI inference on a list of RGB face crops in a single PyTorch forward pass.
-    Leverages multi-threaded PyTorch CPU SIMD/MKL parallelism (7-10x faster than sequential).
+    Run batched AI inference on a list of RGB face crops in a single forward pass.
+    Supports both PyTorch v6 and ONNX Runtime v6 (with fallback for legacy ONNX v5).
     """
     if not face_crops:
         return []
@@ -167,37 +273,13 @@ def infer_faces_batch(face_crops: list) -> list:
     if model is None:
         return [0.5] * len(face_crops)
 
-    sp_list = []
-    app_list = []
-    mot_list = []
+    if MODEL_TYPE == "pytorch" or ONNX_IS_V6:
+        batch_sp, batch_app, batch_mot = _prepare_v6_inputs(face_crops)
+        raw_probs = _run_v6_forward(model, batch_sp, batch_app, batch_mot)
+        return [calibrate_probability(p) for p in raw_probs]
 
-    for i, crop in enumerate(face_crops):
-        pil = Image.fromarray(crop)
-        sp = SWIN_TRANSFORM(pil).unsqueeze(0).unsqueeze(0)  # (1, 1, 3, 224, 224)
-        app = RPPG_APP_TRANSFORM(pil).unsqueeze(0).unsqueeze(0)  # (1, 1, 3, 96, 96)
-
-        if i > 0 and face_crops[i - 1] is not None:
-            prev_pil = Image.fromarray(face_crops[i - 1])
-            prev_app = RPPG_APP_TRANSFORM(prev_pil).unsqueeze(0).unsqueeze(0)
-            mot = (app - prev_app) / (app + prev_app + DIFF_EPS)
-        else:
-            mot = torch.zeros_like(app)
-
-        sp_list.append(sp)
-        app_list.append(app)
-        mot_list.append(mot)
-
-    batch_sp = torch.cat(sp_list, dim=0).to(DEVICE)
-    batch_app = torch.cat(app_list, dim=0).to(DEVICE)
-    batch_mot = torch.cat(mot_list, dim=0).to(DEVICE)
-
-    with torch.inference_mode():
-        logits = model(batch_sp, batch_app, batch_mot)
-        raw_probs = torch.sigmoid(logits).squeeze(-1).tolist()
-        if isinstance(raw_probs, float):
-            raw_probs = [raw_probs]
-
-    return [calibrate_probability(p) for p in raw_probs]
+    # Legacy 2-input ONNX v5 fallback
+    return [infer_face(crop) for crop in face_crops]
 
 def frame_to_base64(frame_bgr: np.ndarray, quality: int = 75) -> str:
     """Encode a BGR frame as JPEG base64 string."""
@@ -262,6 +344,8 @@ def health():
     return {
         "status": "ok",
         "model_loaded": MODEL_LOADED,
+        "model_type": MODEL_TYPE,
+        "model_path": MODEL_PATH,
         "device": str(DEVICE),
     }
 
@@ -515,7 +599,7 @@ async def ws_webcam(ws: WebSocket, camera_index: int = 0):
                     print(f"Async infer error: {ex}")
                 current_task = None
 
-             (MediaPipe runs in ~5ms)
+            # MediaPipe runs in ~5ms
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             results = face_det.process(rgb)
             detections = []
