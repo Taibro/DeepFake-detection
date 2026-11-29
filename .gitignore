@@ -14,3 +14,4 @@ wheels/
 *.mov
 *.pth
 *.onnx
+.docs
