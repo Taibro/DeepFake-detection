@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { Camera, Monitor, Film, RefreshCw, Play, Square, Upload, Maximize, Minimize, ExternalLink } from "lucide-react";
 
-const API = "http://localhost:8000";
+const API = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
 
 const theme = {
   huitNavy: "#003b71",         huitNavyHover: "#002b53",
@@ -377,7 +377,7 @@ function MetricGauge({ prob, label }) {
   );
 }
 
-function ResultsPanel({ detections, smoothedProb, faceFound, mode }) {
+function ResultsPanel({ detections, smoothedProb, faceFound }) {
   const isFake = smoothedProb > 0.5;
 
   return (
@@ -515,14 +515,20 @@ function WebcamMode() {
   const [smoothedProb, setSmoothedProb] = useState(0.5);
   const [faceFound, setFaceFound] = useState(false);
   const [fps, setFps] = useState(0);
-  const fpsRef = useRef({ count: 0, last: Date.now() });
+  const fpsRef = useRef({ count: 0, last: 0 });
 
   const [cameraIndex, setCameraIndex] = useState(1);
   const [scanHeight, setScanHeight] = useState(440);
   const [isExpanded, setIsExpanded] = useState(false);
 
+  const stop = useCallback(() => {
+    wsRef.current?.close();
+    setRunning(false); setFrame(null); setFaceFound(false); setDetections([]); setFps(0);
+  }, []);
+
   const start = useCallback(() => {
-    const ws = new WebSocket(`${API.replace("http", "ws")}/ws/webcam?camera_index=${cameraIndex}`);
+    fpsRef.current = { count: 0, last: Date.now() };
+    const ws = new WebSocket(`${API.replace(/^http/, "ws")}/ws/webcam?camera_index=${cameraIndex}`);
     ws.onmessage = (e) => {
       const data = JSON.parse(e.data);
       if (data.error) { stop(); return; }
@@ -541,12 +547,7 @@ function WebcamMode() {
     ws.onclose = () => { setRunning(false); setFrame(null); };
     wsRef.current = ws;
     setRunning(true);
-  }, [cameraIndex]);
-
-  const stop = useCallback(() => {
-    wsRef.current?.close();
-    setRunning(false); setFrame(null); setFaceFound(false); setDetections([]); setFps(0);
-  }, []);
+  }, [cameraIndex, stop]);
 
   useEffect(() => () => wsRef.current?.close(), []);
 
@@ -656,16 +657,16 @@ function WindowMode() {
   const [smoothedProb, setSmoothedProb] = useState(0.5);
   const [faceFound, setFaceFound] = useState(false);
   const [fps, setFps] = useState(0);
-  const fpsRef = useRef({ count: 0, last: Date.now() });
+  const fpsRef = useRef({ count: 0, last: 0 });
 
   const [scanHeight, setScanHeight] = useState(440);
   const [isExpanded, setIsExpanded] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [warningMsg, setWarningMsg] = useState("");
 
-  const getTargetWin = (id = selectedId) => {
+  const getTargetWin = useCallback((id = selectedId) => {
     return windows.find(w => String(w.id ?? w) === String(id)) || null;
-  };
+  }, [selectedId, windows]);
 
   const fetchWindows = async () => {
     try {
@@ -673,23 +674,44 @@ function WindowMode() {
       const d = await r.json();
       const list = d.windows || [];
       setWindows(list);
-            setSelectedId(prev => {
+      setSelectedId(prev => {
         if (!list.length) return "";
         const exists = list.some(w => String(w.id ?? w) === String(prev));
         if (exists) return prev;
         return String(list[0].id ?? list[0]);
       });
-    } catch {}
+    } catch {
+      setWindows([]);
+    }
   };
 
-  useEffect(() => { fetchWindows(); }, []);
+  useEffect(() => {
+    let active = true;
+    fetch(`${API}/api/windows`)
+      .then(r => r.json())
+      .then(d => {
+        if (!active) return;
+        const list = d.windows || [];
+        setWindows(list);
+        setSelectedId(prev => {
+          if (!list.length) return "";
+          const exists = list.some(w => String(w.id ?? w) === String(prev));
+          if (exists) return prev;
+          return String(list[0].id ?? list[0]);
+        });
+      })
+      .catch(() => {
+        if (active) setWindows([]);
+      });
+    return () => { active = false; };
+  }, []);
 
-    const handleSelectWindow = (newId) => {
+  const handleSelectWindow = (newId) => {
     setSelectedId(newId);
     setErrorMsg("");
     setWarningMsg("");
 
-        if (running && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (running && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       const target = getTargetWin(newId);
       const winId = target?.id ?? (isNaN(Number(newId)) ? null : Number(newId));
       const winTitle = target?.title ?? newId;
@@ -701,7 +723,7 @@ function WindowMode() {
     }
   };
 
-    const activateWindow = async () => {
+  const activateWindow = async () => {
     const target = getTargetWin();
     if (!target && !selectedId) return;
     try {
@@ -718,13 +740,20 @@ function WindowMode() {
     }
   };
 
+  const stop = useCallback(() => {
+    wsRef.current?.close();
+    setRunning(false); setFrame(null); setFaceFound(false); setDetections([]); setFps(0);
+    setWarningMsg("");
+  }, []);
+
   const start = useCallback(() => {
     const target = getTargetWin();
     if (!target && !selectedId) return;
     setErrorMsg("");
     setWarningMsg("");
+    fpsRef.current = { count: 0, last: Date.now() };
 
-    const ws = new WebSocket(`${API.replace("http", "ws")}/ws/window`);
+    const ws = new WebSocket(`${API.replace(/^http/, "ws")}/ws/window`);
     const winId = target?.id ?? (isNaN(Number(selectedId)) ? null : Number(selectedId));
     const winTitle = target?.title ?? selectedId;
 
@@ -765,13 +794,7 @@ function WindowMode() {
     ws.onclose = () => { setRunning(false); setFrame(null); };
     wsRef.current = ws;
     setRunning(true);
-  }, [selectedId, windows]);
-
-  const stop = useCallback(() => {
-    wsRef.current?.close();
-    setRunning(false); setFrame(null); setFaceFound(false); setDetections([]); setFps(0);
-    setWarningMsg("");
-  }, []);
+  }, [selectedId, getTargetWin, stop]);
 
   useEffect(() => () => wsRef.current?.close(), []);
 
@@ -930,7 +953,7 @@ function VideoMode() {
       const r = await fetch(`${API}/api/analyze-video`, { method: "POST", body: fd });
       const d = await r.json();
       if (d.error) setError(d.error); else setResult(d);
-    } catch (e) { setError("Không thể kết nối đến máy chủ backend."); }
+    } catch { setError("Không thể kết nối đến máy chủ backend."); }
     clearInterval(interval); setProgress(100); setAnalyzing(false);
   };
 

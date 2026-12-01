@@ -1,6 +1,7 @@
-import torch
-import torch.nn as nn
 import timm
+import torch
+from torch import nn
+
 
 class SpatialTransformerDetector(nn.Module):
     def __init__(self, backbone_name="swin_base_patch4_window7_224", pretrained=False, drop_path_rate=0.2):
