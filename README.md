@@ -1,6 +1,8 @@
 # A Hybrid Spatial-Physiological Approach with Adaptive Reliability Gating for Compression-Robust Deepfake Detection
 
 [![Paper](https://img.shields.io/badge/Journal-SIViP%20(Springer)-blue.svg)](https://www.springer.com/journal/11760)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-deepfake--fe.pages.dev-F38020?logo=cloudflarepages&logoColor=white)](https://deepfake-fe.pages.dev)
+[![Backend API](https://img.shields.io/badge/Backend%20API-Modal.com-00D26A)](https://taibro--deepfake.modal.run/docs)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Hardware](https://img.shields.io/badge/Compute-NVIDIA%20Tesla%20T4%20(2x16GB)-76b900.svg?logo=nvidia&logoColor=white)](https://www.kaggle.com/)
 [![Web App](https://img.shields.io/badge/Stack-FastAPI%20%7C%20React--Vite-009688.svg)]()
@@ -9,10 +11,13 @@
 
 This repository hosts the official experimental notebooks, model implementation, and real-time scanning application of **DF-FusionModel CAN**, a multimodal framework coupling multi-frame spatial representations with biologically verified remote photoplethysmography (rPPG) and an adaptive reliability gating mechanism for compression-resilient deepfake detection.
 
+> **Live Demo:** Try the hosted web scanner directly at **[https://deepfake-fe.pages.dev](https://deepfake-fe.pages.dev)** (powered by FastAPI + ONNX Runtime on Modal: **[https://taibro--deepfake.modal.run/docs](https://taibro--deepfake.modal.run/docs)**).
+
 ---
 
 ## Table of Contents
 
+- [Live Demo](#live-demo)
 - [Overview](#overview)
 - [Framework Architecture](#framework-architecture)
 - [Physiological Verification & Adaptive Gating](#physiological-verification--adaptive-gating)
@@ -28,6 +33,7 @@ This repository hosts the official experimental notebooks, model implementation,
   - [Curriculum Training](#curriculum-training)
   - [Evaluation & Benchmark Reproduction](#evaluation--benchmark-reproduction)
 - [Real-Time Web Application (Scanner Deployment)](#real-time-web-application-scanner-deployment)
+  - [Live Cloud Demo](#live-cloud-demo)
   - [1. Download Pre-Trained Weights](#1-download-pre-trained-weights)
   - [2. Backend Setup (FastAPI & uv)](#2-backend-setup-fastapi--uv)
   - [3. Frontend Setup (React & Vite)](#3-frontend-setup-react--vite)
@@ -35,6 +41,17 @@ This repository hosts the official experimental notebooks, model implementation,
 - [Qualitative Visualizations](#qualitative-visualizations)
 - [Citation](#citation)
 - [License](#license)
+
+---
+
+## Live Demo
+
+| Service | Platform | URL | Notes |
+| :--- | :--- | :--- | :--- |
+| **Web Scanner UI** | Cloudflare Pages | **[https://deepfake-fe.pages.dev](https://deepfake-fe.pages.dev)** | Video Upload & Live Webcam UI |
+| **Inference API & Docs** | Modal.com (Serverless) | **[https://taibro--deepfake.modal.run/docs](https://taibro--deepfake.modal.run/docs)** | FastAPI + ONNX INT8 (`fusion_model_v6_best_int8.onnx`), auto scale-to-zero |
+
+> *Note: Serverless cold start takes a few seconds on the first request after idle. OS-level Screen/Window Capture requires running the application locally on Desktop.*
 
 ---
 
@@ -223,9 +240,13 @@ The training process can be executed end-to-end or staged independently via the 
 
 The repository provides a complete real-time Deepfake Scanner application consisting of a FastAPI backend and a React-Vite frontend.
 
+### Live Cloud Demo
+- **Frontend Web App:** [https://deepfake-fe.pages.dev](https://deepfake-fe.pages.dev)
+- **Backend API Base URL:** [https://taibro--deepfake.modal.run](https://taibro--deepfake.modal.run) ([Swagger UI](https://taibro--deepfake.modal.run/docs))
+
 ### 1. Download Pre-Trained Weights
 1. Download the pre-trained weights from this [Google Drive Link](https://drive.google.com/drive/folders/1laoOpUTVbEoQo_XHTYFWyYmc84bZ74HV?hl=vi).
-2. Place the downloaded `.onnx` file (e.g., `fusion_model_v5_best.onnx`) directly into the `backend/` directory.
+2. Place the downloaded `.pth` / `.onnx` weights (e.g., `fusion_model_best.pth` or `fusion_model_v6_best_int8.onnx`) directly into the `backend/` directory.
 
 ### 2. Backend Setup (FastAPI & uv)
 The backend uses [uv](https://github.com/astral-sh/uv) for fast package management.
