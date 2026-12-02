@@ -507,49 +507,305 @@ function ResultsPanel({ detections, smoothedProb, faceFound }) {
   );
 }
 
-function WebcamMode() {
+function drawOverlayDetections(canvas, detections, frameWidth, frameHeight) {
+  if (!canvas) return;
+  const w = frameWidth || 640;
+  const h = frameHeight || 480;
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, w, h);
+
+  for (const det of detections || []) {
+    const { x1, y1, x2, y2 } = det.bbox || {};
+    if (x1 == null || y1 == null || x2 == null || y2 == null) continue;
+    const isFake = Boolean(det.is_fake);
+    const color = isFake ? "#dc0000" : "#00c850";
+    const pct = Number(det.confidence ?? 0).toFixed(1);
+    const label = `${isFake ? "DEEPFAKE" : "REAL"}: ${pct}%`;
+
+    const lineW = Math.max(2, Math.round(w / 240));
+    ctx.lineWidth = lineW;
+    ctx.strokeStyle = color;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+    const fontSize = Math.max(14, Math.round(w / 38));
+    ctx.font = `bold ${fontSize}px Roboto, Arial, sans-serif`;
+    const padX = 6;
+    const boxH = fontSize + 10;
+    const textW = ctx.measureText(label).width + padX * 2;
+    const bannerY = Math.max(0, y1 - boxH);
+
+    ctx.fillStyle = color;
+    ctx.fillRect(x1, bannerY, textW, boxH);
+    ctx.fillStyle = "#ffffff";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, x1 + padX, bannerY + boxH / 2);
+  }
+}
+
+function useBrowserStreamScanner({ maxCaptureWidth = 640, mirrorVideo = false } = {}) {
+  const videoRef = useRef(null);
+  const overlayRef = useRef(null);
+  const captureCanvasRef = useRef(null);
   const wsRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const busyRef = useRef(false);
+  const sentAtRef = useRef(0);
+
   const [running, setRunning] = useState(false);
-  const [frame, setFrame] = useState(null);
   const [detections, setDetections] = useState([]);
   const [smoothedProb, setSmoothedProb] = useState(0.5);
   const [faceFound, setFaceFound] = useState(false);
-  const [fps, setFps] = useState(0);
-  const fpsRef = useRef({ count: 0, last: 0 });
+  const [latencyMs, setLatencyMs] = useState(0);
+  const [aiStatus, setAiStatus] = useState("idle");
+  const [errorMsg, setErrorMsg] = useState("");
 
-  const [cameraIndex, setCameraIndex] = useState(1);
+  const cleanup = useCallback(() => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (wsRef.current) {
+      wsRef.current.onopen = null;
+      wsRef.current.onmessage = null;
+      wsRef.current.onerror = null;
+      wsRef.current.onclose = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    if (overlayRef.current) {
+      const ctx = overlayRef.current.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, overlayRef.current.width, overlayRef.current.height);
+    }
+    busyRef.current = false;
+  }, []);
+
+  const stop = useCallback(() => {
+    cleanup();
+    setRunning(false);
+    setFaceFound(false);
+    setDetections([]);
+    setLatencyMs(0);
+    setAiStatus("idle");
+  }, [cleanup]);
+
+  const startWithStream = useCallback((stream) => {
+    cleanup();
+    setErrorMsg("");
+    setDetections([]);
+    setFaceFound(false);
+    setSmoothedProb(0.5);
+    setAiStatus("connecting");
+    streamRef.current = stream;
+
+    const videoEl = videoRef.current;
+    if (videoEl) {
+      videoEl.srcObject = stream;
+      videoEl.play().catch(() => {});
+    }
+
+    const primaryTrack = stream.getVideoTracks()[0];
+    if (primaryTrack) {
+      primaryTrack.onended = () => {
+        stop();
+      };
+    }
+
+    const ws = new WebSocket(`${API.replace(/^http/, "ws")}/ws/analyze-stream`);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setAiStatus("analyzing");
+      timerRef.current = setInterval(() => {
+        const v = videoRef.current;
+        if (!v || v.readyState < 2 || v.videoWidth === 0) return;
+        if (busyRef.current || ws.readyState !== WebSocket.OPEN) return;
+
+        const scale = v.videoWidth > maxCaptureWidth ? maxCaptureWidth / v.videoWidth : 1;
+        const cw = Math.max(1, Math.round(v.videoWidth * scale));
+        const ch = Math.max(1, Math.round(v.videoHeight * scale));
+
+        if (!captureCanvasRef.current) {
+          captureCanvasRef.current = document.createElement("canvas");
+        }
+        const capCanvas = captureCanvasRef.current;
+        if (capCanvas.width !== cw) capCanvas.width = cw;
+        if (capCanvas.height !== ch) capCanvas.height = ch;
+
+        const ctx = capCanvas.getContext("2d");
+        if (!ctx) return;
+
+        ctx.save();
+        if (mirrorVideo) {
+          ctx.translate(cw, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(v, 0, 0, cw, ch);
+        ctx.restore();
+
+        busyRef.current = true;
+        sentAtRef.current = performance.now();
+        capCanvas.toBlob(
+          blob => {
+            if (blob && ws.readyState === WebSocket.OPEN) {
+              ws.send(blob);
+            } else {
+              busyRef.current = false;
+            }
+          },
+          "image/jpeg",
+          0.78
+        );
+      }, 140);
+    };
+
+    ws.onmessage = (e) => {
+      busyRef.current = false;
+      const data = JSON.parse(e.data);
+      if (data.error) {
+        setErrorMsg(data.error);
+        stop();
+        return;
+      }
+      setAiStatus("ready");
+      if (sentAtRef.current > 0) {
+        setLatencyMs(Math.round(performance.now() - sentAtRef.current));
+      }
+      const dets = data.detections || [];
+      setDetections(dets);
+      setSmoothedProb(data.smoothed_prob ?? 0.5);
+      setFaceFound(data.face_found ?? false);
+      drawOverlayDetections(overlayRef.current, dets, data.frame_width, data.frame_height);
+    };
+
+    ws.onerror = () => {
+      setErrorMsg("Không thể kết nối WebSocket tới máy chủ phân tích AI.");
+      stop();
+    };
+
+    ws.onclose = () => {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      busyRef.current = false;
+    };
+
+    setRunning(true);
+  }, [cleanup, maxCaptureWidth, mirrorVideo, stop]);
+
+  useEffect(() => () => cleanup(), [cleanup]);
+
+  return {
+    videoRef,
+    overlayRef,
+    running,
+    detections,
+    smoothedProb,
+    faceFound,
+    latencyMs,
+    aiStatus,
+    errorMsg,
+    setErrorMsg,
+    startWithStream,
+    stop,
+  };
+}
+
+function WebcamMode() {
+  const {
+    videoRef,
+    overlayRef,
+    running,
+    detections,
+    smoothedProb,
+    faceFound,
+    latencyMs,
+    aiStatus,
+    errorMsg,
+    setErrorMsg,
+    startWithStream,
+    stop,
+  } = useBrowserStreamScanner({ maxCaptureWidth: 640, mirrorVideo: true });
+
+  const [cameras, setCameras] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState("");
   const [scanHeight, setScanHeight] = useState(440);
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const stop = useCallback(() => {
-    wsRef.current?.close();
-    setRunning(false); setFrame(null); setFaceFound(false); setDetections([]); setFps(0);
+  const loadCameras = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = devices.filter(d => d.kind === "videoinput");
+      setCameras(videoInputs);
+      setSelectedDeviceId(prev => {
+        if (prev && videoInputs.some(d => d.deviceId === prev)) return prev;
+        return videoInputs[0]?.deviceId || "";
+      });
+    } catch {
+      setCameras([]);
+    }
   }, []);
 
-  const start = useCallback(() => {
-    fpsRef.current = { count: 0, last: Date.now() };
-    const ws = new WebSocket(`${API.replace(/^http/, "ws")}/ws/webcam?camera_index=${cameraIndex}`);
-    ws.onmessage = (e) => {
-      const data = JSON.parse(e.data);
-      if (data.error) { stop(); return; }
-      setFrame(`data:image/jpeg;base64,${data.frame}`);
-      setDetections(data.detections || []);
-      setSmoothedProb(data.smoothed_prob ?? 0.5);
-      setFaceFound(data.face_found ?? false);
-      fpsRef.current.count++;
-      const now = Date.now();
-      if (now - fpsRef.current.last >= 1000) {
-        setFps(fpsRef.current.count);
-        fpsRef.current = { count: 0, last: now };
-      }
-    };
-    ws.onerror = () => stop();
-    ws.onclose = () => { setRunning(false); setFrame(null); };
-    wsRef.current = ws;
-    setRunning(true);
-  }, [cameraIndex, stop]);
+  useEffect(() => {
+    let active = true;
+    if (!navigator.mediaDevices?.enumerateDevices) return undefined;
+    navigator.mediaDevices.enumerateDevices()
+      .then(devices => {
+        if (!active) return;
+        const videoInputs = devices.filter(d => d.kind === "videoinput");
+        setCameras(videoInputs);
+        setSelectedDeviceId(prev => {
+          if (prev && videoInputs.some(d => d.deviceId === prev)) return prev;
+          return videoInputs[0]?.deviceId || "";
+        });
+      })
+      .catch(() => {
+        if (active) setCameras([]);
+      });
+    return () => { active = false; };
+  }, []);
 
-  useEffect(() => () => wsRef.current?.close(), []);
+  const start = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMsg("Trình duyệt không hỗ trợ truy cập Camera hoặc trang chưa chạy trên HTTPS.");
+      return;
+    }
+    setErrorMsg("");
+    try {
+      const constraints = {
+        video: selectedDeviceId
+          ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
+          : { width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      startWithStream(stream);
+      await loadCameras();
+    } catch (err) {
+      const name = err?.name || "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setErrorMsg("Bạn đã từ chối quyền truy cập Camera. Vui lòng cấp quyền Camera trên thanh địa chỉ trình duyệt.");
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        setErrorMsg("Không tìm thấy thiết bị Webcam nào trên máy của bạn.");
+      } else {
+        setErrorMsg(`Không thể mở Camera: ${err?.message || name || "Lỗi không xác định"}`);
+      }
+    }
+  }, [loadCameras, selectedDeviceId, setErrorMsg, startWithStream]);
+
+  const activeCameraLabel = cameras.find(c => c.deviceId === selectedDeviceId)?.label || "Webcam Trình duyệt";
 
   return (
     <div className="tab-content" style={{ ...styles.grid, gridTemplateColumns: isExpanded ? "1fr" : "1fr 400px" }}>
@@ -557,26 +813,52 @@ function WebcamMode() {
         <div style={styles.cardHeader}>
           <span style={styles.cardTitle}>Luồng Giám sát Webcam</span>
           <span style={styles.cardSubtitle}>
-            {running ? `Đang phát · ${fps} FPS` : "Chưa kích hoạt"}
+            {running
+              ? (aiStatus === "connecting" ? "Đang kết nối AI..." : `Đang phân tích${latencyMs > 0 ? ` · ${latencyMs} ms/lần` : ""}`)
+              : "Chưa kích hoạt"}
           </span>
         </div>
         <div style={styles.cardBody}>
           <div style={{ display: "flex", gap: "10px", alignItems: "stretch" }}>
-                        <div style={{ ...styles.videoFrame, height: scanHeight, flex: 1 }}>
-              {!frame && <div className="scan-line" />}
-              {frame ? (
-                <>
-                  <img src={frame} alt="Webcam Feed" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-                  <div style={{ position: "absolute", top: 10, left: 10, right: 10, display: "flex", justifyContent: "space-between", pointerEvents: "none" }}>
-                    <div style={styles.hudBadge}>
-                      Camera: {cameraIndex === 1 ? "Webcam Rời USB (1)" : cameraIndex === 0 ? "Webcam Laptop (0)" : `Camera (${cameraIndex})`}
-                    </div>
-                    <div style={styles.hudBadge}>
-                      Tốc độ: {fps} FPS
-                    </div>
+            <div style={{ ...styles.videoFrame, height: scanHeight, flex: 1 }}>
+              {!running && <div className="scan-line" />}
+              <div style={{ position: "relative", display: running ? "inline-flex" : "none", maxWidth: "100%", maxHeight: "100%" }}>
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  style={{
+                    maxWidth: "100%",
+                    maxHeight: scanHeight,
+                    display: "block",
+                    transform: "scaleX(-1)",
+                  }}
+                />
+                <canvas
+                  ref={overlayRef}
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: "100%",
+                    height: "100%",
+                    pointerEvents: "none",
+                  }}
+                />
+              </div>
+
+              {running && (
+                <div style={{ position: "absolute", top: 10, left: 10, right: 10, display: "flex", justifyContent: "space-between", pointerEvents: "none" }}>
+                  <div style={styles.hudBadge}>
+                    Camera: {activeCameraLabel.length > 30 ? `${activeCameraLabel.slice(0, 30)}...` : activeCameraLabel}
                   </div>
-                </>
-              ) : (
+                  <div style={styles.hudBadge}>
+                    {aiStatus === "connecting" ? "Đang khởi động AI..." : (latencyMs > 0 ? `AI: ${latencyMs} ms` : "Đang quét...")}
+                  </div>
+                </div>
+              )}
+
+              {!running && (
                 <div style={{ textAlign: "center", color: "#9ca3af" }}>
                   <div style={{ width: 52, height: 52, borderRadius: "50%", backgroundColor: "rgba(0, 59, 113, 0.25)", border: "1px solid rgba(0, 91, 170, 0.4)", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 12px" }}>
                     <Camera size={24} color="#38bdf8" />
@@ -587,7 +869,7 @@ function WebcamMode() {
               )}
             </div>
 
-                        <div style={styles.sliderContainer}>
+            <div style={styles.sliderContainer}>
               <span style={{ fontSize: 10, fontWeight: 700, color: theme.textMuted }}>H</span>
               <input
                 type="range"
@@ -610,65 +892,98 @@ function WebcamMode() {
             </div>
           </div>
 
-                    <div style={{ marginTop: "16px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <button style={styles.btnOutline} onClick={() => setIsExpanded(!isExpanded)}>
-              {isExpanded ? <><Minimize size={14} /> Thu gọn</> : <><Maximize size={14} /> Mở rộng</>}
-            </button>
+          <div style={{ marginTop: "16px", display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+              <button style={styles.btnOutline} onClick={() => setIsExpanded(!isExpanded)}>
+                {isExpanded ? <><Minimize size={14} /> Thu gọn</> : <><Maximize size={14} /> Mở rộng</>}
+              </button>
 
-            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-              <select
-                value={cameraIndex}
-                onChange={e => setCameraIndex(Number(e.target.value))}
-                disabled={running}
-                style={{ ...styles.select, opacity: running ? 0.6 : 1 }}
-              >
-                <option value={1}>Camera 1: Webcam Rời USB (UGREEN 4K / Rời)</option>
-                <option value={0}>Camera 0: Webcam Laptop (Tích hợp)</option>
-                <option value={2}>Camera 2: Webcam Rời USB (Kênh phụ)</option>
-                <option value={3}>Camera 3: OBS Virtual Camera / Khác</option>
-              </select>
+              <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                <select
+                  value={selectedDeviceId}
+                  onChange={e => setSelectedDeviceId(e.target.value)}
+                  disabled={running}
+                  style={{ ...styles.select, opacity: running ? 0.6 : 1, maxWidth: 300 }}
+                >
+                  {cameras.length === 0 ? (
+                    <option value="">Camera mặc định của thiết bị</option>
+                  ) : (
+                    cameras.map((cam, idx) => (
+                      <option key={cam.deviceId || idx} value={cam.deviceId}>
+                        {cam.label || `Camera #${idx + 1} (Chưa cấp quyền đọc tên)`}
+                      </option>
+                    ))
+                  )}
+                </select>
 
-              {!running ? (
-                <button style={styles.btnPrimary} onClick={start}>
-                  <Play size={14} /> Bắt đầu giám sát
-                </button>
-              ) : (
-                <button style={styles.btnDanger} onClick={stop}>
-                  <Square size={14} /> Dừng giám sát
-                </button>
-              )}
+                {!running ? (
+                  <button style={styles.btnPrimary} onClick={start}>
+                    <Play size={14} /> Bắt đầu giám sát
+                  </button>
+                ) : (
+                  <button style={styles.btnDanger} onClick={stop}>
+                    <Square size={14} /> Dừng giám sát
+                  </button>
+                )}
+              </div>
             </div>
+
+            {errorMsg && (
+              <div style={{ padding: "8px 12px", backgroundColor: theme.alertBg, border: `1px solid ${theme.alertBorder}`, color: theme.alertRed, fontSize: 12, borderRadius: "5px" }}>
+                Lỗi: {errorMsg}
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} mode="webcam" />
+      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} />
     </div>
   );
 }
 
-function WindowMode() {
+function WindowMode({ desktopCaptureAvailable }) {
+  const {
+    videoRef,
+    overlayRef,
+    running: browserRunning,
+    detections: browserDetections,
+    smoothedProb: browserProb,
+    faceFound: browserFaceFound,
+    latencyMs: browserLatencyMs,
+    aiStatus: browserAiStatus,
+    errorMsg: browserErrorMsg,
+    setErrorMsg: setBrowserErrorMsg,
+    startWithStream,
+    stop: stopBrowser,
+  } = useBrowserStreamScanner({ maxCaptureWidth: 960, mirrorVideo: false });
+
   const wsRef = useRef(null);
+  const [captureSource, setCaptureSource] = useState("browser");
   const [windows, setWindows] = useState([]);
   const [selectedId, setSelectedId] = useState("");
-  const [running, setRunning] = useState(false);
+  const [localRunning, setLocalRunning] = useState(false);
   const [frame, setFrame] = useState(null);
-  const [detections, setDetections] = useState([]);
-  const [smoothedProb, setSmoothedProb] = useState(0.5);
-  const [faceFound, setFaceFound] = useState(false);
+  const [localDetections, setLocalDetections] = useState([]);
+  const [localProb, setLocalProb] = useState(0.5);
+  const [localFaceFound, setLocalFaceFound] = useState(false);
   const [fps, setFps] = useState(0);
   const fpsRef = useRef({ count: 0, last: 0 });
 
   const [scanHeight, setScanHeight] = useState(440);
   const [isExpanded, setIsExpanded] = useState(false);
-  const [errorMsg, setErrorMsg] = useState("");
+  const [localErrorMsg, setLocalErrorMsg] = useState("");
   const [warningMsg, setWarningMsg] = useState("");
+  const [sharedLabel, setSharedLabel] = useState("Cửa sổ / Màn hình Trình duyệt");
+
+  const useBrowserMode = !desktopCaptureAvailable || captureSource === "browser";
 
   const getTargetWin = useCallback((id = selectedId) => {
     return windows.find(w => String(w.id ?? w) === String(id)) || null;
   }, [selectedId, windows]);
 
-  const fetchWindows = async () => {
+  const fetchWindows = useCallback(async () => {
+    if (!desktopCaptureAvailable) return;
     try {
       const r = await fetch(`${API}/api/windows`);
       const d = await r.json();
@@ -683,9 +998,10 @@ function WindowMode() {
     } catch {
       setWindows([]);
     }
-  };
+  }, [desktopCaptureAvailable]);
 
   useEffect(() => {
+    if (!desktopCaptureAvailable) return undefined;
     let active = true;
     fetch(`${API}/api/windows`)
       .then(r => r.json())
@@ -704,14 +1020,14 @@ function WindowMode() {
         if (active) setWindows([]);
       });
     return () => { active = false; };
-  }, []);
+  }, [desktopCaptureAvailable]);
 
   const handleSelectWindow = (newId) => {
     setSelectedId(newId);
-    setErrorMsg("");
+    setLocalErrorMsg("");
     setWarningMsg("");
 
-    if (running && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (localRunning && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       const target = getTargetWin(newId);
       const winId = target?.id ?? (isNaN(Number(newId)) ? null : Number(newId));
       const winTitle = target?.title ?? newId;
@@ -740,16 +1056,16 @@ function WindowMode() {
     }
   };
 
-  const stop = useCallback(() => {
+  const stopLocal = useCallback(() => {
     wsRef.current?.close();
-    setRunning(false); setFrame(null); setFaceFound(false); setDetections([]); setFps(0);
+    setLocalRunning(false); setFrame(null); setLocalFaceFound(false); setLocalDetections([]); setFps(0);
     setWarningMsg("");
   }, []);
 
-  const start = useCallback(() => {
+  const startLocal = useCallback(() => {
     const target = getTargetWin();
     if (!target && !selectedId) return;
-    setErrorMsg("");
+    setLocalErrorMsg("");
     setWarningMsg("");
     fpsRef.current = { count: 0, last: Date.now() };
 
@@ -767,8 +1083,8 @@ function WindowMode() {
     ws.onmessage = (e) => {
       const data = JSON.parse(e.data);
       if (data.error) {
-        setErrorMsg(data.error);
-        stop();
+        setLocalErrorMsg(data.error);
+        stopLocal();
         return;
       }
       if (data.warning) {
@@ -780,9 +1096,9 @@ function WindowMode() {
       if (data.frame) {
         setFrame(`data:image/jpeg;base64,${data.frame}`);
       }
-      setDetections(data.detections || []);
-      setSmoothedProb(data.smoothed_prob ?? 0.5);
-      setFaceFound(data.face_found ?? false);
+      setLocalDetections(data.detections || []);
+      setLocalProb(data.smoothed_prob ?? 0.5);
+      setLocalFaceFound(data.face_found ?? false);
       fpsRef.current.count++;
       const now = Date.now();
       if (now - fpsRef.current.last >= 1000) {
@@ -790,51 +1106,124 @@ function WindowMode() {
         fpsRef.current = { count: 0, last: now };
       }
     };
-    ws.onerror = () => { setErrorMsg("Lỗi kết nối WebSocket"); stop(); };
-    ws.onclose = () => { setRunning(false); setFrame(null); };
+    ws.onerror = () => { setLocalErrorMsg("Lỗi kết nối WebSocket"); stopLocal(); };
+    ws.onclose = () => { setLocalRunning(false); setFrame(null); };
     wsRef.current = ws;
-    setRunning(true);
-  }, [selectedId, getTargetWin, stop]);
+    setLocalRunning(true);
+  }, [selectedId, getTargetWin, stopLocal]);
+
+  const startBrowser = useCallback(async () => {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setBrowserErrorMsg("Trình duyệt không hỗ trợ chia sẻ màn hình (Screen Capture) hoặc chưa chạy trên HTTPS.");
+      return;
+    }
+    setBrowserErrorMsg("");
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: "never" },
+        audio: false,
+      });
+      const label = stream.getVideoTracks()[0]?.label || "Cửa sổ / Màn hình đã chọn";
+      setSharedLabel(label);
+      startWithStream(stream);
+    } catch (err) {
+      const name = err?.name || "";
+      if (name !== "NotAllowedError" && name !== "AbortError") {
+        setBrowserErrorMsg(`Không thể chia sẻ màn hình: ${err?.message || name || "Lỗi không xác định"}`);
+      }
+    }
+  }, [setBrowserErrorMsg, startWithStream]);
 
   useEffect(() => () => wsRef.current?.close(), []);
 
-  const activeTitle = getTargetWin()?.title || (selectedId ? String(selectedId) : "Chưa chọn cửa sổ");
+  const running = useBrowserMode ? browserRunning : localRunning;
+  const detections = useBrowserMode ? browserDetections : localDetections;
+  const smoothedProb = useBrowserMode ? browserProb : localProb;
+  const faceFound = useBrowserMode ? browserFaceFound : localFaceFound;
+  const errorMsg = useBrowserMode ? browserErrorMsg : localErrorMsg;
+  const activeTitle = useBrowserMode
+    ? sharedLabel
+    : (getTargetWin()?.title || (selectedId ? String(selectedId) : "Chưa chọn cửa sổ"));
 
   return (
     <div className="tab-content" style={{ ...styles.grid, gridTemplateColumns: isExpanded ? "1fr" : "1fr 400px" }}>
       <div style={styles.card}>
         <div style={styles.cardHeader}>
-          <span style={styles.cardTitle}>Quét Cửa sổ Ứng dụng</span>
+          <span style={styles.cardTitle}>Quét Cửa sổ & Màn hình</span>
           <span style={styles.cardSubtitle}>
-            {running ? `Đang quét · ${fps} FPS` : "Sẵn sàng"}
+            {running
+              ? (useBrowserMode
+                ? (browserAiStatus === "connecting" ? "Đang kết nối AI..." : `Đang phân tích${browserLatencyMs > 0 ? ` · ${browserLatencyMs} ms/lần` : ""}`)
+                : `Đang quét · ${fps} FPS`)
+              : "Sẵn sàng"}
           </span>
         </div>
         <div style={styles.cardBody}>
           <div style={{ display: "flex", gap: "10px", alignItems: "stretch" }}>
             <div style={{ ...styles.videoFrame, height: scanHeight, flex: 1 }}>
-              {!frame && <div className="scan-line" />}
-              {frame ? (
+              {((useBrowserMode && !browserRunning) || (!useBrowserMode && !frame)) && <div className="scan-line" />}
+
+              <div style={{ position: "relative", display: useBrowserMode && browserRunning ? "inline-flex" : "none", maxWidth: "100%", maxHeight: "100%" }}>
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  style={{
+                    maxWidth: "100%",
+                    maxHeight: scanHeight,
+                    display: "block",
+                  }}
+                />
+                <canvas
+                  ref={overlayRef}
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: "100%",
+                    height: "100%",
+                    pointerEvents: "none",
+                  }}
+                />
+              </div>
+
+              {useBrowserMode && browserRunning && (
+                <div style={{ position: "absolute", top: 10, left: 10, right: 10, display: "flex", justifyContent: "space-between", pointerEvents: "none" }}>
+                  <div style={styles.hudBadge}>
+                    Mục tiêu: {activeTitle.length > 32 ? `${activeTitle.substring(0, 32)}...` : activeTitle}
+                  </div>
+                  <div style={styles.hudBadge}>
+                    {browserAiStatus === "connecting" ? "Đang khởi động AI..." : (browserLatencyMs > 0 ? `AI: ${browserLatencyMs} ms` : "Đang quét...")}
+                  </div>
+                </div>
+              )}
+
+              {!useBrowserMode && frame && (
                 <>
                   <img src={frame} alt="Window Capture" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
                   <div style={{ position: "absolute", top: 10, left: 10, right: 10, display: "flex", justifyContent: "space-between", pointerEvents: "none" }}>
                     <div style={styles.hudBadge}>
-                      Mục tiêu: {activeTitle.length > 32 ? activeTitle.substring(0, 32) + "..." : activeTitle}
+                      Mục tiêu: {activeTitle.length > 32 ? `${activeTitle.substring(0, 32)}...` : activeTitle}
                     </div>
                     <div style={styles.hudBadge}>
                       Tốc độ: {fps} FPS
                     </div>
                   </div>
                 </>
-              ) : (
-                <div style={{ textAlign: "center", color: "#9ca3af" }}>
+              )}
+
+              {((useBrowserMode && !browserRunning) || (!useBrowserMode && !frame)) && (
+                <div style={{ textAlign: "center", color: "#9ca3af", padding: "0 16px" }}>
                   <div style={{ width: 52, height: 52, borderRadius: "50%", backgroundColor: "rgba(0, 59, 113, 0.25)", border: "1px solid rgba(0, 91, 170, 0.4)", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 12px" }}>
                     <Monitor size={24} color="#38bdf8" />
                   </div>
                   <div style={{ fontSize: 14, fontWeight: 600, color: "#f3f4f6" }}>
-                    {warningMsg || (running ? "Đang kết nối tới cửa sổ..." : "Chưa quét cửa sổ nào")}
+                    {warningMsg || (running ? "Đang kết nối tới cửa sổ..." : "Chưa quét cửa sổ / màn hình nào")}
                   </div>
                   <div style={{ fontSize: 12, marginTop: 4, color: "#9ca3af" }}>
-                    {running ? "Đang nhận luồng khung hình từ cửa sổ mục tiêu" : "Chọn ứng dụng (VLC, Chrome, Zoom) và bấm Bắt đầu quét"}
+                    {useBrowserMode
+                      ? "Bấm 'Chọn Cửa sổ / Màn hình' để chọn Tab trình duyệt, ứng dụng (VLC, Zoom) hoặc toàn màn hình"
+                      : (running ? "Đang nhận luồng khung hình từ cửa sổ mục tiêu" : "Chọn ứng dụng (VLC, Chrome, Zoom) và bấm Bắt đầu quét")}
                   </div>
                 </div>
               )}
@@ -864,51 +1253,97 @@ function WindowMode() {
           </div>
 
           <div style={{ marginTop: "16px", display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <div style={{ flex: 1 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              {desktopCaptureAvailable && (
                 <select
-                  value={selectedId}
-                  onChange={e => handleSelectWindow(e.target.value)}
-                  style={{ ...styles.select, width: "100%", cursor: "pointer" }}
-                  title={running ? "Chọn để đổi cửa sổ quét ngay lập tức" : "Chọn cửa sổ để quét"}
+                  value={captureSource}
+                  onChange={e => {
+                    stopBrowser();
+                    stopLocal();
+                    setCaptureSource(e.target.value);
+                  }}
+                  style={styles.select}
                 >
-                  {windows.length === 0 ? (
-                    <option value="">Không tìm thấy cửa sổ nào</option>
-                  ) : (
-                    windows.map(w => {
-                      const id = String(w.id ?? w);
-                      const title = w.title ?? w;
-                      const prefix = w.is_minimized ? "[Thu nhỏ] " : "";
-                      return <option key={id} value={id}>{prefix}{title}</option>;
-                    })
-                  )}
+                  <option value="browser">Trình duyệt (Screen / Tab / Window)</option>
+                  <option value="desktop">Desktop Local (pygetwindow)</option>
                 </select>
-              </div>
+              )}
 
-              <button
-                style={styles.btnOutline}
-                onClick={activateWindow}
-                title="Hiển thị và đưa cửa sổ đã chọn lên phía trước màn hình"
-              >
-                <ExternalLink size={14} /> Mở cửa sổ
-              </button>
+              {useBrowserMode ? (
+                <>
+                  <div style={{ flex: 1, fontSize: 12.5, color: theme.textMuted, padding: "0 4px" }}>
+                    {browserRunning
+                      ? <>Đang chia sẻ: <strong>{sharedLabel}</strong></>
+                      : "Hỗ trợ quét trực tiếp Tab YouTube/TikTok, cửa sổ Zoom/VLC hoặc toàn màn hình."}
+                  </div>
 
-              <button style={styles.btnOutline} onClick={fetchWindows} title="Làm mới danh sách cửa sổ">
-                <RefreshCw size={14} /> Tải lại
-              </button>
+                  <button style={styles.btnOutline} onClick={() => setIsExpanded(!isExpanded)}>
+                    {isExpanded ? <Minimize size={14} /> : <Maximize size={14} />}
+                  </button>
 
-              <button style={styles.btnOutline} onClick={() => setIsExpanded(!isExpanded)}>
-                {isExpanded ? <Minimize size={14} /> : <Maximize size={14} />}
-              </button>
-
-              {!running ? (
-                <button style={styles.btnPrimary} onClick={start} disabled={!selectedId}>
-                  <Play size={14} /> Bắt đầu quét
-                </button>
+                  {!browserRunning ? (
+                    <button style={styles.btnPrimary} onClick={startBrowser}>
+                      <Play size={14} /> Chọn Cửa sổ / Màn hình
+                    </button>
+                  ) : (
+                    <>
+                      <button style={styles.btnOutline} onClick={startBrowser}>
+                        <RefreshCw size={14} /> Đổi nguồn
+                      </button>
+                      <button style={styles.btnDanger} onClick={stopBrowser}>
+                        <Square size={14} /> Dừng quét
+                      </button>
+                    </>
+                  )}
+                </>
               ) : (
-                <button style={styles.btnDanger} onClick={stop}>
-                  <Square size={14} /> Dừng quét
-                </button>
+                <>
+                  <div style={{ flex: 1 }}>
+                    <select
+                      value={selectedId}
+                      onChange={e => handleSelectWindow(e.target.value)}
+                      style={{ ...styles.select, width: "100%", cursor: "pointer" }}
+                      title={localRunning ? "Chọn để đổi cửa sổ quét ngay lập tức" : "Chọn cửa sổ để quét"}
+                    >
+                      {windows.length === 0 ? (
+                        <option value="">Không tìm thấy cửa sổ nào</option>
+                      ) : (
+                        windows.map(w => {
+                          const id = String(w.id ?? w);
+                          const title = w.title ?? w;
+                          const prefix = w.is_minimized ? "[Thu nhỏ] " : "";
+                          return <option key={id} value={id}>{prefix}{title}</option>;
+                        })
+                      )}
+                    </select>
+                  </div>
+
+                  <button
+                    style={styles.btnOutline}
+                    onClick={activateWindow}
+                    title="Hiển thị và đưa cửa sổ đã chọn lên phía trước màn hình"
+                  >
+                    <ExternalLink size={14} /> Mở cửa sổ
+                  </button>
+
+                  <button style={styles.btnOutline} onClick={fetchWindows} title="Làm mới danh sách cửa sổ">
+                    <RefreshCw size={14} /> Tải lại
+                  </button>
+
+                  <button style={styles.btnOutline} onClick={() => setIsExpanded(!isExpanded)}>
+                    {isExpanded ? <Minimize size={14} /> : <Maximize size={14} />}
+                  </button>
+
+                  {!localRunning ? (
+                    <button style={styles.btnPrimary} onClick={startLocal} disabled={!selectedId}>
+                      <Play size={14} /> Bắt đầu quét
+                    </button>
+                  ) : (
+                    <button style={styles.btnDanger} onClick={stopLocal}>
+                      <Square size={14} /> Dừng quét
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
@@ -917,7 +1352,7 @@ function WindowMode() {
                 Lỗi: {errorMsg}
               </div>
             )}
-            {warningMsg && !errorMsg && (
+            {warningMsg && !errorMsg && !useBrowserMode && (
               <div style={{ padding: "8px 12px", backgroundColor: "#fffbeb", border: "1px solid #fef3c7", color: "#b45309", fontSize: 12, borderRadius: "5px" }}>
                 ℹ️ {warningMsg}
               </div>
@@ -926,7 +1361,7 @@ function WindowMode() {
         </div>
       </div>
 
-      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} mode="window" />
+      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} />
     </div>
   );
 }
@@ -1177,7 +1612,7 @@ export default function App() {
         </div>
 
         {tab === "webcam" && <WebcamMode />}
-        {tab === "window" && <WindowMode />}
+        {tab === "window" && <WindowMode desktopCaptureAvailable={Boolean(health?.desktop_capture_available)} />}
         {tab === "video" && <VideoMode />}
       </main>
 

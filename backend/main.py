@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import binascii
 import collections
 import concurrent.futures
 import json
@@ -369,6 +370,126 @@ def detect_and_analyze(
             )
 
     return frame_bgr, smoothed_prob, len(detections) > 0, detections
+
+
+def _analyze_stream_frame(
+    frame_bgr: np.ndarray,
+    face_detection,
+    prev_face_crop: np.ndarray | None,
+):
+    ih, iw = frame_bgr.shape[:2]
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    results = face_detection.process(rgb)
+    if not results.detections:
+        return None, None, None, iw, ih
+
+    det = results.detections[0]
+    bb = det.location_data.relative_bounding_box
+    x, y = int(bb.xmin * iw), int(bb.ymin * ih)
+    w, h = int(bb.width * iw), int(bb.height * ih)
+    px, py = int(w * 0.15), int(h * 0.2)
+    x1, y1 = max(0, x - px), max(0, y - py * 2)
+    x2, y2 = min(iw, x + w + px), min(ih, y + h + py)
+
+    face_crop = rgb[y1:y2, x1:x2]
+    if face_crop.size == 0:
+        return None, None, None, iw, ih
+
+    raw_prob = infer_face(face_crop, prev_face_crop)
+    bbox = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+    return raw_prob, bbox, face_crop, iw, ih
+
+
+@app.websocket("/ws/analyze-stream")
+async def ws_analyze_stream(ws: WebSocket):
+    await ws.accept()
+    history: collections.deque = collections.deque(maxlen=8)
+    smoothed_prob = 0.5
+    prev_face_crop = None
+    face_det = MP_FACE.FaceDetection(model_selection=0, min_detection_confidence=0.6)
+    loop = asyncio.get_running_loop()
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+
+            raw_bytes = msg.get("bytes")
+            if raw_bytes is None:
+                text_data = msg.get("text")
+                if not text_data:
+                    continue
+                try:
+                    payload = json.loads(text_data)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+                if payload.get("action") == "reset":
+                    history.clear()
+                    prev_face_crop = None
+                    smoothed_prob = 0.5
+                    continue
+                frame_b64 = payload.get("frame", "")
+                if "," in frame_b64:
+                    frame_b64 = frame_b64.split(",", 1)[1]
+                try:
+                    raw_bytes = base64.b64decode(frame_b64)
+                except (ValueError, binascii.Error):
+                    continue
+
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                continue
+
+            raw_prob, bbox, face_crop, iw, ih = await loop.run_in_executor(
+                INFERENCE_EXECUTOR,
+                _analyze_stream_frame,
+                frame,
+                face_det,
+                prev_face_crop,
+            )
+
+            if raw_prob is None or bbox is None or face_crop is None:
+                await ws.send_json(
+                    {
+                        "face_found": False,
+                        "detections": [],
+                        "smoothed_prob": round(smoothed_prob, 4),
+                        "frame_width": iw,
+                        "frame_height": ih,
+                    }
+                )
+                continue
+
+            prev_face_crop = face_crop
+            history.append(raw_prob)
+            smoothed_prob = sum(history) / len(history)
+            is_fake = smoothed_prob > 0.5
+            pct = smoothed_prob * 100 if is_fake else (1 - smoothed_prob) * 100
+
+            await ws.send_json(
+                {
+                    "face_found": True,
+                    "detections": [
+                        {
+                            "is_fake": is_fake,
+                            "probability": round(smoothed_prob, 4),
+                            "confidence": round(pct, 1),
+                            "bbox": bbox,
+                        }
+                    ],
+                    "smoothed_prob": round(smoothed_prob, 4),
+                    "frame_width": iw,
+                    "frame_height": ih,
+                }
+            )
+    except WebSocketDisconnect:
+        pass
+    except (RuntimeError, OSError, ValueError, cv2.error) as e:
+        print(f"Analyze stream WS error: {e}")
+    finally:
+        face_det.close()
 
 
 @app.get("/api/health")
