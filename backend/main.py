@@ -656,7 +656,7 @@ async def analyze_video(file: Annotated[UploadFile, File()]):
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
 
-    target_samples = 8
+    target_samples = 12
     step = max(1, total_frames // target_samples)
 
     face_det = MP_FACE.FaceDetection(model_selection=0, min_detection_confidence=0.6)
@@ -730,6 +730,7 @@ async def analyze_video(file: Annotated[UploadFile, File()]):
         "verdict": verdict,
         "average_probability": round(avg_prob, 4),
         "confidence": round((avg_prob if verdict == "DEEPFAKE" else 1 - avg_prob) * 100, 1),
+        "total_video_frames": total_frames,
         "total_frames_analyzed": len(frame_results),
         "frames": frame_results,
     }
