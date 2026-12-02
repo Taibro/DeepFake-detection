@@ -336,14 +336,13 @@ const styles = {
 };
 
 function MetricGauge({ prob, label }) {
-  const isFake = prob > 0.5;
-  const confidence = isFake ? prob * 100 : (1 - prob) * 100;
+  const isFake = prob >= 0.5;
   return (
     <div style={{ marginTop: 12, marginBottom: 14 }}>
       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
         <span style={{ color: theme.textMuted, fontWeight: 500 }}>{label}</span>
         <span style={{ color: isFake ? theme.alertRed : theme.successGreen, fontWeight: 700 }}>
-          {confidence.toFixed(1)}% ({isFake ? "DEEPFAKE" : "GENUINE"})
+          {(prob * 100).toFixed(1)}% ({isFake ? "DEEPFAKE" : "GENUINE"})
         </span>
       </div>
       <div style={{ position: "relative", height: 10, backgroundColor: "#e5e7eb", borderRadius: "4px", overflow: "hidden" }}>
@@ -377,8 +376,8 @@ function MetricGauge({ prob, label }) {
   );
 }
 
-function ResultsPanel({ detections, smoothedProb, faceFound }) {
-  const isFake = smoothedProb > 0.5;
+function ResultsPanel({ detections, smoothedProb, faceFound, running = false }) {
+  const isFake = smoothedProb >= 0.5;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
@@ -386,7 +385,7 @@ function ResultsPanel({ detections, smoothedProb, faceFound }) {
         <div style={styles.cardHeader}>
           <span style={styles.cardTitle}>Kết quả Phân tích Trực tiếp</span>
           <span style={styles.cardSubtitle}>
-            {faceFound ? "Đang nhận diện" : "Đang chờ tín hiệu"}
+            {faceFound ? "Đang nhận diện" : running ? "Cảnh báo vùng quét" : "Đang chờ tín hiệu"}
           </span>
         </div>
         <div style={styles.cardBody}>
@@ -455,10 +454,17 @@ function ResultsPanel({ detections, smoothedProb, faceFound }) {
                 </table>
               </div>
             </div>
+          ) : running ? (
+            <div style={{ textAlign: "center", padding: "1.75rem 1rem", backgroundColor: "#fffbeb", border: "1px solid #fcd34d", borderRadius: "6px" }}>
+              <div style={{ fontSize: 14, fontWeight: 700, color: "#b45309" }}>⚠️ Cảnh báo: Không phát hiện khuôn mặt</div>
+              <div style={{ fontSize: 12, marginTop: 6, color: "#92400e", lineHeight: 1.5 }}>
+                Hệ thống tự động tạm ngắt suy luận an toàn. Vui lòng đưa khuôn mặt trở lại vùng quan sát trung tâm.
+              </div>
+            </div>
           ) : (
             <div style={{ textAlign: "center", padding: "2.5rem 1rem", color: theme.textLight }}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: theme.textMuted }}>Chưa phát hiện khuôn mặt</div>
-              <div style={{ fontSize: 12, marginTop: 4 }}>Vui lòng điều chỉnh góc quay hoặc hướng khuôn mặt vào trung tâm</div>
+              <div style={{ fontSize: 14, fontWeight: 600, color: theme.textMuted }}>Sẵn sàng chờ tín hiệu đầu vào</div>
+              <div style={{ fontSize: 12, marginTop: 4 }}>Nhấn Bắt đầu giám sát để khởi tạo luồng phân tích thời gian thực</div>
             </div>
           )}
         </div>
@@ -473,31 +479,31 @@ function ResultsPanel({ detections, smoothedProb, faceFound }) {
             <tbody>
               <tr style={styles.tableRow}>
                 <td style={styles.tableKey}>Mô hình đề xuất</td>
-                <td style={styles.tableVal}>DeepfakeFusionModel</td>
+                <td style={styles.tableVal}>DF-FusionModel CAN (92,10M)</td>
               </tr>
               <tr style={styles.tableRow}>
                 <td style={styles.tableKey}>Nhánh không gian</td>
-                <td style={styles.tableVal}>Swin Transformer-T</td>
+                <td style={styles.tableVal}>Swin-Base (86,70M · 224×224)</td>
               </tr>
               <tr style={styles.tableRow}>
                 <td style={styles.tableKey}>Nhánh sinh lý</td>
-                <td style={styles.tableVal}>Remote-PPG (rPPG)</td>
+                <td style={styles.tableVal}>DeepPhysCAN (rPPG · NFD 96×96)</td>
               </tr>
               <tr style={styles.tableRow}>
                 <td style={styles.tableKey}>Cơ chế hợp nhất</td>
-                <td style={styles.tableVal}>Cross-Attention Network (CAN)</td>
+                <td style={styles.tableVal}>Bidirectional Cross-Attn + Gate g</td>
               </tr>
               <tr style={styles.tableRow}>
-                <td style={styles.tableKey}>Ngưỡng tối ưu EER</td>
-                <td style={styles.tableVal}>T = 0.78 (Calibrated)</td>
+                <td style={styles.tableKey}>Ngưỡng phân loại</td>
+                <td style={styles.tableVal}>τ = 0,50 (EER = 2,14%)</td>
               </tr>
               <tr style={styles.tableRow}>
                 <td style={styles.tableKey}>Tập dữ liệu chuẩn</td>
-                <td style={styles.tableVal}>FaceForensics++ & Celeb-DF</td>
+                <td style={styles.tableVal}>FaceForensics++ C23 & Celeb-DF v2</td>
               </tr>
               <tr style={styles.tableRow}>
                 <td style={styles.tableKey}>Thiết bị suy luận</td>
-                <td style={styles.tableVal}>CPU (Multi-threaded Worker)</td>
+                <td style={styles.tableVal}>CPU / CUDA (Multi-threaded)</td>
               </tr>
             </tbody>
           </table>
@@ -937,7 +943,7 @@ function WebcamMode() {
         </div>
       </div>
 
-      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} />
+      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} running={running} />
     </div>
   );
 }
@@ -1361,7 +1367,7 @@ function WindowMode({ desktopCaptureAvailable }) {
         </div>
       </div>
 
-      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} />
+      <ResultsPanel detections={detections} smoothedProb={smoothedProb} faceFound={faceFound} running={running} />
     </div>
   );
 }
@@ -1512,16 +1518,20 @@ function VideoMode() {
                 <table style={{ ...styles.table, marginTop: 14 }}>
                   <tbody>
                     <tr style={styles.tableRow}>
-                      <td style={styles.tableKey}>Khung hình phân tích</td>
-                      <td style={styles.tableVal}>{result.total_frames_analyzed} frames</td>
+                      <td style={styles.tableKey}>Quy mô video / Mẫu phân tích</td>
+                      <td style={styles.tableVal}>
+                        {result.total_video_frames
+                          ? `${result.total_video_frames} frames (N = ${result.total_frames_analyzed} mẫu)`
+                          : `N = ${result.total_frames_analyzed} mẫu đại diện`}
+                      </td>
                     </tr>
                     <tr style={styles.tableRow}>
                       <td style={styles.tableKey}>Xác suất Deepfake trung bình</td>
                       <td style={styles.tableVal}>{(result.average_probability * 100).toFixed(2)}%</td>
                     </tr>
                     <tr style={styles.tableRow}>
-                      <td style={styles.tableKey}>Ngưỡng quyết định EER</td>
-                      <td style={styles.tableVal}>T = 0.78 (Calibrated)</td>
+                      <td style={styles.tableKey}>Ngưỡng phân loại chuẩn</td>
+                      <td style={styles.tableVal}>τ = 0,50 (EER = 2,14%)</td>
                     </tr>
                   </tbody>
                 </table>
@@ -1541,12 +1551,12 @@ function VideoMode() {
           </div>
           <div style={styles.cardBody}>
             <div style={{ fontSize: 12, color: theme.textMuted, lineHeight: 1.7 }}>
-              Theo đề cương nghiên cứu <strong>CNTT-KLCN174</strong>, mô hình <strong>DeepfakeFusionModel</strong> khai thác đồng thời 2 nguồn đặc trưng độc lập:
+              Theo đề tài nghiên cứu <strong>CNTT-KLCN174</strong>, mô hình <strong>DF-FusionModel CAN</strong> khai thác đồng thời 2 luồng đặc trưng bổ trợ:
             </div>
             <ul style={{ fontSize: 12, color: theme.textMuted, marginTop: 8, paddingLeft: 18, lineHeight: 1.8 }}>
-              <li><strong>Nhánh không gian (Swin Transformer):</strong> Trích xuất đặc trưng thị giác vi mô (texture, blending artifact).</li>
-              <li><strong>Nhánh sinh lý (rPPG):</strong> Ước lượng biến thiên chu kỳ tim mạch từ biến đổi màu sắc mao mạch da mặt qua các khung hình liên tiếp.</li>
-              <li><strong>Hợp nhất Cross-Attention (CAN):</strong> Tự động học mối liên hệ Query-Key-Value giữa 2 nguồn đặc trưng để phân loại nhị phân Real/Fake.</li>
+              <li><strong>Nhánh không gian (Swin-Base):</strong> Trích xuất đặc trưng kết cấu đa tỷ lệ trên N = 12 khung hình (224×224 RGB).</li>
+              <li><strong>Nhánh sinh lý (DeepPhysCAN):</strong> Trích xuất xung huyết rPPG trên T = 96 khung hình liên tục (95 cặp vi sai NFD 96×96).</li>
+              <li><strong>Dung hợp Cross-Attention & Cổng g:</strong> Tương tác chú ý chéo hai chiều (384-d) kết hợp Cổng độ tin cậy thích ứng g ∈ (0, 1).</li>
             </ul>
           </div>
         </div>
@@ -1594,7 +1604,7 @@ export default function App() {
             )}
             {health?.model_loaded && (
               <div style={styles.modelPill}>
-                <span>Trọng số: Calibrated (T=0.78)</span>
+                <span>Mô hình: DF-FusionModel CAN (92,10M)</span>
               </div>
             )}
           </div>
@@ -1633,16 +1643,16 @@ export default function App() {
             <div style={styles.footerColTitle}>ĐỀ TÀI KHÓA LUẬN (MÃ: CNTT-KLCN174)</div>
             <div style={styles.footerText}>
               <strong>Tên đề tài:</strong> Phương pháp lai kết hợp đặc trưng không gian và tín hiệu sinh lý để phát hiện Deepfake sử dụng mô hình học sâu và rPPG<br />
-              <strong>Mô hình đề xuất:</strong> DeepfakeFusionModel (Swin Transformer + rPPG + Cross-Attention Network)<br />
+              <strong>Mô hình đề xuất:</strong> DF-FusionModel CAN (Swin-Base + DeepPhysCAN + Bidirectional Cross-Attention & Gate g)<br />
               <strong>Dữ liệu thực nghiệm:</strong> FaceForensics++ C23 & Celeb-DF v2<br />
-              <strong>Độ đo đánh giá:</strong> Accuracy, AUC, EER (Ngưỡng hiệu chuẩn T=0.78), FAR/FRR
+              <strong>Độ đo đánh giá:</strong> Accuracy (97,82%), AUC-ROC (99,59%), EER (2,14%), FAR/FRR
             </div>
           </div>
 
           <div>
             <div style={styles.footerColTitle}>THÀNH VIÊN THỰC HIỆN ĐỀ TÀI</div>
             <div style={styles.footerText}>
-              <strong>GVHD:</strong> ThS. Phùng Thế Bảo (baopt@huit.edu.vn)<br />
+              <strong>GVHD:</strong> TS. Phùng Thế Bảo – TS. Đỗ Tiến Thành<br />
               <div style={{ marginTop: 6, borderTop: "1px dashed #e5e7eb", paddingTop: 6 }}>
                 <strong>Nhóm sinh viên thực hiện:</strong><br />
                 • Nguyễn Thành Tài — MSSV: 2001230773 (Lớp: 14DHTH05)<br />
